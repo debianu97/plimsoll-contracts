@@ -166,7 +166,7 @@ updating their own entry.
 - **Raised by:** `top_up_stake(reporter, amount)`, `reduce_stake(reporter, amount)`,
   `set_stake_requirement(stake_asset, min_stake_stroops)`.
 - **Cause:** `amount` is zero or negative, or adding `amount` to the existing
-  stake would overflow `i128`; or the configured minimum is negative.
+  stake, or to the total receipt supply, would overflow `i128`; or the configured minimum is negative.
 - **Remedy:** Pass a strictly positive `amount` within `i128` bounds.
 
 ### 7 `InsufficientStake`
