@@ -25,7 +25,7 @@ pub const DISPUTE_HOLDING_PERIOD_SECS: u64 = 86_400;
 const MAX_TAGS: u32 = 5;
 
 /// Contract version. Increment on every behavioural change.
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
 
 // Contract metadata for `stellar contract info meta`
 contractmeta!(key = "description", val = "Plimsoll Reporter Registry");
@@ -67,6 +67,10 @@ enum DataKey {
     /// rather than added to `ReporterInfo`: changing that struct's field
     /// list would change the encoding of every existing reporter entry.
     Score(Address),
+    /// Deposit receipts a reporter holds, one per unit of tracked stake.
+    Receipt(Address),
+    /// Sum of every reporter's `Receipt` balance.
+    ReceiptSupply,
 }
 
 #[contracttype]
@@ -185,6 +189,24 @@ pub struct StakeChanged {
     pub reporter: Address,
     pub old_stake: i128,
     pub new_stake: i128,
+}
+
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ReceiptMinted {
+    #[topic]
+    pub reporter: Address,
+    pub amount: i128,
+    pub balance: i128,
+}
+
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ReceiptBurned {
+    #[topic]
+    pub reporter: Address,
+    pub amount: i128,
+    pub balance: i128,
 }
 
 #[contractevent]
@@ -473,6 +495,68 @@ fn read_score(env: &Env, reporter: &Address) -> i32 {
     score.unwrap_or(0)
 }
 
+fn read_receipt(env: &Env, reporter: &Address) -> i128 {
+    let key = DataKey::Receipt(reporter.clone());
+    let balance = env.storage().persistent().get::<_, i128>(&key);
+    if balance.is_some() {
+        env.storage()
+            .persistent()
+            .extend_ttl(&key, PERSISTENT_THRESHOLD, PERSISTENT_EXTEND_TO);
+    }
+    balance.unwrap_or(0)
+}
+
+fn read_receipt_supply(env: &Env) -> i128 {
+    env.storage()
+        .instance()
+        .get(&DataKey::ReceiptSupply)
+        .unwrap_or(0)
+}
+
+/// Mint or burn whatever brings `reporter`'s receipts level with `stake`.
+///
+/// Settling to the stake, rather than applying the caller's delta, means a
+/// receipt can never be minted or burned twice for the same stake, and that
+/// stake recorded before receipts existed is picked up by the next change.
+fn settle_receipt(env: &Env, reporter: &Address, stake: i128) {
+    let balance = read_receipt(env, reporter);
+    if stake == balance {
+        return;
+    }
+    let supply = (read_receipt_supply(env) - balance)
+        .checked_add(stake)
+        .unwrap_or_else(|| panic_with_error!(env, RegistryError::InvalidStakeAmount));
+    let key = DataKey::Receipt(reporter.clone());
+    if stake == 0 {
+        env.storage().persistent().remove(&key);
+    } else {
+        env.storage().persistent().set(&key, &stake);
+        env.storage()
+            .persistent()
+            .extend_ttl(&key, PERSISTENT_THRESHOLD, PERSISTENT_EXTEND_TO);
+    }
+    env.storage()
+        .instance()
+        .set(&DataKey::ReceiptSupply, &supply);
+    if stake > balance {
+        ReceiptMinted {
+            reporter: reporter.clone(),
+            amount: stake - balance,
+            balance: stake,
+        }
+        .publish(env);
+    } else {
+        ReceiptBurned {
+            reporter: reporter.clone(),
+            amount: balance - stake,
+            balance: stake,
+        }
+        .publish(env);
+    }
+}
+
+/// Store a reporter's tracked stake and settle their receipts to it. Every
+/// stake change goes through here, so the two cannot drift.
 fn write_stake(env: &Env, reporter: &Address, old_stake: i128, new_stake: i128) {
     let key = DataKey::Stake(reporter.clone());
     if new_stake == 0 {
@@ -490,6 +574,7 @@ fn write_stake(env: &Env, reporter: &Address, old_stake: i128, new_stake: i128) 
         new_stake,
     }
     .publish(env);
+    settle_receipt(env, reporter, new_stake);
 }
 
 fn require_valid_name(env: &Env, name: &String) {
@@ -813,6 +898,18 @@ impl ReporterRegistry {
     /// A reporter's tracked stake, or `0` when none is recorded.
     pub fn stake_of(env: Env, reporter: Address) -> i128 {
         read_stake(&env, &reporter)
+    }
+
+    /// Deposit receipts `reporter` holds: one per unit of tracked stake, or
+    /// `0` when none. Receipts are proof of a stake record, not a claim on
+    /// funds held here, and cannot be transferred.
+    pub fn receipt_balance(env: Env, reporter: Address) -> i128 {
+        read_receipt(&env, &reporter)
+    }
+
+    /// Receipts outstanding across every reporter.
+    pub fn receipt_supply(env: Env) -> i128 {
+        read_receipt_supply(&env)
     }
 
     /// Replace a registered reporter's optional public metadata. The reporter
